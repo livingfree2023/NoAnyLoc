@@ -91,22 +91,77 @@ Google 和各大厂的大数据中枢收到请求后，会发现：**“这个�
 
 在宿主机母机终端中复制并执行以下任一命令即可：
 
-#### 方案 A：一键极速运行控制台（推荐）
+> ⚠️ 脚本以 root 运行并改写防火墙。建议先下载、阅读、核对后再执行（方案 C），不要通过第三方加速镜像获取。
+
+#### 方案 A：一键运行控制台
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/0xdabiaoge/NoAnyLoc/main/noanyloc.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/livingfree2023/NoAnyLoc/main/noanyloc.sh)
 ```
-*(加速镜像备用：`bash <(curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/0xdabiaoge/NoAnyLoc/main/noanyloc.sh)`)*
 
 #### 方案 B：一键静默安装并立即开启全局防护（适合批量脚本编排）
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/0xdabiaoge/NoAnyLoc/main/noanyloc.sh) start
+bash <(curl -fsSL https://raw.githubusercontent.com/livingfree2023/NoAnyLoc/main/noanyloc.sh) start
 ```
 
 #### 方案 C：安装为系统全局命令 `noanyloc`
 ```bash
-curl -fsSL https://raw.githubusercontent.com/0xdabiaoge/NoAnyLoc/main/noanyloc.sh -o /usr/local/bin/noanyloc && chmod +x /usr/local/bin/noanyloc
+curl -fsSL https://raw.githubusercontent.com/livingfree2023/NoAnyLoc/main/noanyloc.sh -o /usr/local/bin/noanyloc && chmod +x /usr/local/bin/noanyloc
 ```
 安装后，随时在终端直接输入 `noanyloc` 即可调出管理控制台！
+
+---
+
+## 🧩 与 runman-agent / Docker / ufw 共存（v2.4 新增）
+
+[runman-agent](https://github.com/narwhal-cloud/runman-agent-rs) 用自己的 nftables 表（`inet runman` / `bridge runman`）做 NAT 与隔离，同时**每 30 秒**检查一次 iptables `FORWARD`，缺了就在**第 1 位**插入两条放行规则：
+
+```text
+-A FORWARD -i rmbr0 -m comment --comment runman -j ACCEPT
+-A FORWARD -o rmbr0 -m comment --comment runman -j ACCEPT
+```
+
+这两条 ACCEPT 一旦排在 `-j NOANYLOC` 前面，**所有小鸡的出站流量都会直接放行，NOANYLOC 完全失效**。Docker（`DOCKER-USER` / `DOCKER-FORWARD`）、ufw 也有类似行为；另外 `nftables.service` 重载会执行 `flush ruleset`，把 iptables-nft 规则一起清空。
+
+v2.4 的处理方式：
+
+- **规则顺序守护** `noanyloc-heal.timer`：每分钟检查 NOANYLOC 是否仍在 `FORWARD` / `OUTPUT` 第 1 位、规则与 IPSet 是否完整，不满足就用本地缓存（不做 DNS）立即重建。runman 只在自己的规则**缺失**时才插入，所以 NOANYLOC 回到顶部之后会一直保持在上面。最坏情况下的无保护窗口约 1 分钟。
+- **开机顺序**：`noanyloc.service` 排在 `runman-agent.service`、`docker.service`、`nftables.service` 之后启动。
+- **先插入再删除**旧跳转，重建过程中不会出现空窗。
+- 两者互不修改对方的表 / 链：NoAnyLoc 只管 `NOANYLOC` 链和 `noanyloc_v4/v6` 集合；runman 的 `inet runman` 表不受影响，runman 卸载时也只删除它自己的两条规则。
+- WireGuard 独立 IP（`rw*` 网卡）的实例流量同样经过宿主机 `FORWARD`，一样受到拦截。runman 的 rfw（XDP）只处理入站，与本脚本无关。
+
+检查方法：
+
+```bash
+iptables -L FORWARD -n --line-numbers | head -5
+```
+
+第 1 行必须是 `NOANYLOC`。控制台主菜单的「规则优先级」一栏也会显示这一状态。
+
+---
+
+## ⚙️ 配置项 `/etc/noanyloc/noanyloc.conf`
+
+| 配置 | 默认 | 说明 |
+| :--- | :---: | :--- |
+| `UPDATE_INTERVAL_HOURS` | `2` | DNS 重新解析、刷新 IPSet 的间隔 |
+| `ENABLE_SNI_BLOCK` | `1` | 七层 SNI 字符串拦截（Google 定位只能靠这一层） |
+| `BLOCK_QUIC` | `1` | 拒绝出站 UDP 443。QUIC/HTTP3 的 SNI 在加密的 Initial 包里，字符串匹配看不到，安卓 GMS 大量使用 QUIC。拒绝后客户端会回落到 TCP，SNI 规则才能生效。**副作用**：小鸡出站到 UDP 443 的代理链（例如落地机的 Hysteria2 / TUIC 监听 443）会断，需要时设为 `0` |
+| `SNI_SCAN_BYTES` | `8192` | 只扫描每条连接上行前 N 字节（需 `xt_connbytes`）。ClientHello 一定在里面，大流量不再逐包匹配，CPU 开销大幅降低。设为 `0` 则扫描全部数据包 |
+
+修改后执行 `noanyloc restart`，或在菜单 5 中切换。
+
+---
+
+## ⚠️ 已知局限
+
+- **SNI 字符串匹配按单个数据包进行**：启用后量子密钥交换的 ClientHello 可能超过 1 个 TCP 包，而 Chrome 会随机打乱扩展顺序，SNI 偶尔会落在第 2 个包里。这种情况下仍可命中（第 2 个包同样会被扫描），但域名恰好被包边界切开时会漏掉。
+- **ECH（加密 ClientHello）** 普及后，SNI 拦截会逐步失效。
+- **字符串匹配不只看 SNI**：80/443 上行前 8 KB 中出现 `locationhistory`、`semanticlocation`、`.ls.apple.com` 等字样的请求都会被重置（包括 Apple 地图）。
+- **IPSet 层依赖本机 DNS 结果**：小鸡用 DoH 或其他解析器可能拿到不同的 CDN 节点 IP，因此这一层只是辅助，主力是 SNI 层。
+- **隧道内的流量**（小鸡自己再套 WireGuard / 代理）无法识别。
+- 本脚本会检查小鸡流量内容（字符串匹配）并拒绝部分服务，**请告知你的用户**。
+- 内核缺少 `xt_string` 时（部分精简云内核，如 Ubuntu `linux-kvm`），SNI 层无法加载，脚本会明确报错，而不是静默跳过。可以用 `iptables -S NOANYLOC | grep -c string` 确认。
 
 ---
 
@@ -189,13 +244,14 @@ curl -fsSL https://raw.githubusercontent.com/0xdabiaoge/NoAnyLoc/main/noanyloc.s
 | :--- | :--- |
 | `noanyloc` | **呼出交互主菜单**：可视化查看宿主机网络参数、启停防护与诊断 |
 | `noanyloc start` | **启动/加载防护**：注入 `FORWARD` 与 `OUTPUT` 拦截链条并自启定时保鲜 |
-| `noanyloc stop` | **暂停/撤销防护**：清空并卸载自定义规则链，宿主机恢复直连无残留 |
+| `noanyloc stop` | **暂停/撤销防护**：清空并卸载自定义规则链，重启后也保持暂停 |
 | `noanyloc restart` | **平滑重载系统**：重新构建 IPSet 内存集合与 Netfilter 流水线 |
-| `noanyloc update` | **强制刷新 IP 资产池**：多路并发解析定位端点并毫秒级热替换 |
-| `noanyloc upgrade` | **在线热升级脚本**：从 GitHub 官方仓库拉取最新版本并平滑覆盖升级 |
+| `noanyloc update` | **强制刷新 IP 资产池**：多路并发解析定位端点并毫秒级热替换（暂停状态下不执行） |
+| `noanyloc heal` | **规则顺序守护**：检查并恢复 NOANYLOC 在 FORWARD/OUTPUT 顶部（定时器每分钟自动执行） |
+| `noanyloc upgrade` | **在线升级脚本**：从本仓库 GitHub 直连下载，显示 SHA256 与差异行数，确认后才安装 |
 | `noanyloc stats` | **查看可视化拦截战报**：直观展示拦截次数、阻断数据量及各维度命中明细 |
 | `noanyloc test` | **一键全景体检**：发起对 Google/YouTube/Cloudflare 的穿透诊断并输出报告 |
-| `noanyloc uninstall` | **彻底卸载自毁**：清除所有防火墙规则、Systemd 服务、配置目录与脚本自身，100% 零残留 |
+| `noanyloc uninstall` | **彻底卸载**：清除防火墙规则、Systemd 服务、配置目录与 `/usr/local/bin/noanyloc`（不删除你的源码副本） |
 
 ---
 
@@ -259,6 +315,21 @@ curl -fsSL https://raw.githubusercontent.com/0xdabiaoge/NoAnyLoc/main/noanyloc.s
 1. **效果不作绝对保证**：本项目旨在通过宿主机底层防火墙（Netfilter）针对已知主流厂商（Google、Apple、Microsoft、Mozilla、高通等）的网络定位 API、系统位置历史上报与众包扫描接口进行阻断，以**最大程度降低宿主机及下属容器 IP 被“送中”的概率**。
 2. **定位判定维度的复杂性**：各大厂商（尤其是 Google）的 IP 地理位置推断机制属于高度复杂的黑盒风控体系，除了 Wi-Fi 与基站众包扫描之外，还可能融合用户在浏览器端主动授权的手机硬件 GPS 经纬度、历史 IP 数据库漂移、BGP Anycast 广播路由、WebRTC 本地探测、Google 账号历史行为关联等多重维度。
 3. **免责与风险自担**：**本项目按“现状”（AS-IS）提供，不承诺亦无法保证 100% 免疫“送中”或恢复已送中的 IP**。请使用者理性看待网络技术对抗，并在日常使用中保持良好的科学上网安全习惯（如不在代理节点下主动授权浏览器物理 GPS 定位）。作者不对使用本项目产生的任何直接或间接后果承担连带责任。
+
+---
+
+## 📝 本 fork 相对上游的改动 (v2.4)
+
+- 新增规则顺序守护，解决与 runman-agent / Docker / ufw 的 FORWARD 顺序冲突以及 `nft flush ruleset` 清空问题
+- 新增 QUIC (UDP 443) 拒绝，堵住 Google 定位走 HTTP/3 绕过 SNI 的缺口
+- SNI 匹配限定在每条连接前 8 KB（`xt_connbytes`），降低 CPU 开销与误伤
+- `xt_string` / `xt_connbytes` 改为真实插入规则探测内核支持，加载失败时明确报错
+- 在线更新：移除第三方加速镜像，显示 SHA256 并需人工确认，只覆盖 `/usr/local/bin/noanyloc`
+- 暂停状态持久化（定时器、开机服务、cron 不会再悄悄重新开启）
+- 临时文件改用 `mktemp` 私有目录；加入 `flock` 防止并发改写防火墙
+- 卸载不再删除你运行的源码文件
+
+上游项目：[0xdabiaoge/NoAnyLoc](https://github.com/0xdabiaoge/NoAnyLoc)
 
 ---
 
