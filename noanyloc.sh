@@ -6,23 +6,28 @@
 # 适用场景: LXC / KVM 虚拟化宿主机、物理母机出网总闸门
 # 核心作用: 在宿主机出网总闸门处，强力阻断流经系统及所有 LXC 容器的定位 API 请求，
 #           从根本上防止客户端因开启定位/Google GMS 上报导致宿主机与小鸡 IP 被“送中”。
-# 项目主页: https://github.com/0xdabiaoge/NoAnyLoc
+# 项目主页: https://github.com/livingfree2023/NoAnyLoc (fork 自 0xdabiaoge/NoAnyLoc)
 # ==============================================================================
 
 set -o pipefail
 
 # 全局配置常量
-SCRIPT_VERSION="v2.3"
-GITHUB_RAW_URL="https://raw.githubusercontent.com/0xdabiaoge/NoAnyLoc/main/noanyloc.sh"
-GHPROXY_RAW_URL="https://ghfast.top/https://raw.githubusercontent.com/0xdabiaoge/NoAnyLoc/main/noanyloc.sh"
+SCRIPT_VERSION="v2.4"
+# 在线更新只从本 fork 的 GitHub 仓库拉取（不再使用第三方加速镜像）
+GITHUB_REPO_URL="https://github.com/livingfree2023/NoAnyLoc"
+GITHUB_RAW_URL="https://raw.githubusercontent.com/livingfree2023/NoAnyLoc/main/noanyloc.sh"
 
 CONF_DIR="/etc/noanyloc"
 DOMAINS_FILE="${CONF_DIR}/domains.conf"
 CONFIG_FILE="${CONF_DIR}/noanyloc.conf"
+STATE_FILE="${CONF_DIR}/enabled"
+LOCK_FILE="/run/noanyloc.lock"
 SCRIPT_PATH="/usr/local/bin/noanyloc"
 SYSTEMD_SERVICE="/etc/systemd/system/noanyloc.service"
 SYSTEMD_TIMER="/etc/systemd/system/noanyloc-update.timer"
 SYSTEMD_TIMER_SERVICE="/etc/systemd/system/noanyloc-update.service"
+SYSTEMD_HEAL_TIMER="/etc/systemd/system/noanyloc-heal.timer"
+SYSTEMD_HEAL_SERVICE="/etc/systemd/system/noanyloc-heal.service"
 
 IPSET4="noanyloc_v4"
 IPSET6="noanyloc_v6"
@@ -144,14 +149,6 @@ has_ipv6() {
     return 1
 }
 
-# 检测内核是否支持 xt_string 字符串匹配模块
-has_xt_string() {
-    if iptables -m string --help 2>&1 | grep -q "\-\-algo" >/dev/null 2>&1; then
-        return 0
-    fi
-    return 1
-}
-
 # 初始化配置目录与默认域名库
 init_env() {
     mkdir -p "${CONF_DIR}"
@@ -182,6 +179,11 @@ EOF
 UPDATE_INTERVAL_HOURS=2
 # 是否开启高级 SNI 字符串熔断 (0: 关闭, 1: 开启)
 ENABLE_SNI_BLOCK=1
+# 是否拒绝出站 UDP 443 (QUIC/HTTP3)，迫使客户端回落到 TCP 以便 SNI 规则生效 (0: 关闭, 1: 开启)
+# 注意：会影响小鸡出站到 UDP 443 的代理链 (如落地机为 Hysteria2/TUIC 监听 443)
+BLOCK_QUIC=1
+# SNI 只扫描每条连接上行的前 N 字节 (0 = 扫描全部数据包，CPU 开销大)
+SNI_SCAN_BYTES=8192
 EOF
     fi
 
@@ -260,9 +262,11 @@ detect_host_network() {
 # ==============================================================================
 
 resolve_targets() {
-    local v4_tmp_file="/tmp/noanyloc_v4.tmp"
-    local v6_tmp_file="/tmp/noanyloc_v6.tmp"
-    rm -f "${v4_tmp_file}" "${v6_tmp_file}"
+    # root 运行，使用私有临时目录，避免 /tmp 固定文件名被符号链接攻击
+    local work_dir
+    work_dir=$(mktemp -d /tmp/noanyloc.XXXXXX) || { log_err "无法创建临时目录"; return 1; }
+    local v4_tmp_file="${work_dir}/v4.tmp"
+    local v6_tmp_file="${work_dir}/v6.tmp"
     touch "${v4_tmp_file}" "${v6_tmp_file}"
 
     # 读取域名配置
@@ -307,8 +311,8 @@ resolve_targets() {
     wait
 
     # 排序去重过滤
-    local new_v4="/tmp/noanyloc_v4_new.txt"
-    local new_v6="/tmp/noanyloc_v6_new.txt"
+    local new_v4="${work_dir}/v4_new.txt"
+    local new_v6="${work_dir}/v6_new.txt"
     sort -u "${v4_tmp_file}" | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' > "${new_v4}" 2>/dev/null || true
     sort -u "${v6_tmp_file}" | grep -iE '^([0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}$' > "${new_v6}" 2>/dev/null || true
     rm -f "${v4_tmp_file}" "${v6_tmp_file}"
@@ -337,117 +341,217 @@ resolve_targets() {
             log_warn "外部 DNS 解析 IPv6 暂无响应，已自动平滑沿用本地有效规则缓存 (${count_v6} 个 IP)。"
         fi
     fi
+    rm -rf "${work_dir}"
 
     log_info "DNS 解析与资产汇聚完毕：有效 IPv4 节点 ${count_v4} 个，IPv6 节点 ${count_v6} 个。"
+}
+
+# ==============================================================================
+# 运行配置 / 并发锁 / 内核能力探测
+# ==============================================================================
+
+# 读取运行配置（先给默认值，兼容旧版配置文件缺少新字段的情况）
+load_config() {
+    UPDATE_INTERVAL_HOURS=2
+    ENABLE_SNI_BLOCK=1
+    BLOCK_QUIC=1
+    SNI_SCAN_BYTES=8192
+    if [ -f "${CONFIG_FILE}" ]; then
+        # shellcheck disable=SC1090
+        source "${CONFIG_FILE}"
+    fi
+    if ! [[ "${UPDATE_INTERVAL_HOURS}" =~ ^[0-9]+$ ]] || [ "${UPDATE_INTERVAL_HOURS}" -le 0 ]; then
+        UPDATE_INTERVAL_HOURS=2
+    fi
+    [[ "${SNI_SCAN_BYTES}" =~ ^[0-9]+$ ]] || SNI_SCAN_BYTES=8192
+}
+
+# 互斥锁：防止定时刷新、规则守护与手动操作同时改写防火墙
+acquire_lock() {
+    command -v flock >/dev/null 2>&1 || return 0
+    exec 9>"${LOCK_FILE}"
+    if ! flock -w 120 9; then
+        log_err "等待其他 noanyloc 进程释放锁超时，本次操作已放弃。"
+        exit 1
+    fi
+}
+
+release_lock() {
+    command -v flock >/dev/null 2>&1 || return 0
+    flock -u 9 2>/dev/null || true
+}
+
+# 在临时链里真实插入一条规则来验证内核模块是否可用
+# （只看 iptables 帮助信息不可靠：用户态扩展存在不代表内核模块存在）
+probe_rule() {
+    local tool="$1"
+    shift
+    local probe="NOANYLOC_PROBE"
+    local ok=1
+    "${tool}" -w -N "${probe}" 2>/dev/null || "${tool}" -w -F "${probe}" 2>/dev/null
+    "${tool}" -w -A "${probe}" "$@" 2>/dev/null && ok=0
+    "${tool}" -w -F "${probe}" 2>/dev/null
+    "${tool}" -w -X "${probe}" 2>/dev/null
+    return "${ok}"
+}
+
+# 内核是否支持 xt_string 字符串匹配
+has_xt_string() {
+    probe_rule "${1:-iptables}" -p tcp -m string --string noanyloc-probe --algo bm -j RETURN
+}
+
+# 内核是否支持 xt_connbytes（用于只扫描每条连接的前 N 字节）
+has_connbytes() {
+    probe_rule "${1:-iptables}" -m connbytes --connbytes 0:1 --connbytes-dir original --connbytes-mode bytes -j RETURN
 }
 
 # ==============================================================================
 # IPSet 原子化更新与防火墙链条装载
 # ==============================================================================
 
+# 从缓存文件原子替换 IPSet: $1=集合名 $2=inet|inet6 $3=IP 列表文件
+reload_ipset() {
+    local set="$1" family="$2" file="$3"
+    local tmp_set="${set}_tmp"
+    ipset create "${tmp_set}" hash:ip family "${family}" hashsize 1024 maxelem 65536 -exist
+    ipset flush "${tmp_set}"
+    if [ -f "${file}" ]; then
+        local ip
+        while read -r ip; do
+            [ -n "${ip}" ] && { ipset add "${tmp_set}" "${ip}" -exist 2>/dev/null || true; }
+        done < "${file}"
+    fi
+    ipset create "${set}" hash:ip family "${family}" hashsize 1024 maxelem 65536 -exist
+    # 原子替换：毫秒级热更新，零丢包
+    ipset swap "${tmp_set}" "${set}"
+    ipset destroy "${tmp_set}" 2>/dev/null || true
+}
+
+# 把 NOANYLOC 挂到 FORWARD / OUTPUT 第 1 位。
+# 先插入新跳转再删除旧跳转，替换过程中不会出现无保护的空窗。
+hook_chain() {
+    local tool="$1" base n
+    for base in FORWARD OUTPUT; do
+        "${tool}" -w -I "${base}" 1 -j "${CHAIN_NAME}"
+        # iptables -S 第 1 行是 -P 策略，所以规则序号 = 行号 - 1；从后往前删
+        for n in $("${tool}" -w -S "${base}" 2>/dev/null \
+                | awk -v r="-A ${base} -j ${CHAIN_NAME}" '$0 == r { print NR - 1 }' | sort -rn); do
+            [ "${n}" -gt 1 ] && "${tool}" -w -D "${base}" "${n}" 2>/dev/null
+        done
+    done
+}
+
+# 为单个协议族构建 NOANYLOC 链: $1=iptables|ip6tables $2=IPSet 名 $3=ICMP 拒绝类型
+build_chain() {
+    local tool="$1" set="$2" icmp_reject="$3"
+
+    "${tool}" -w -N "${CHAIN_NAME}" 2>/dev/null || true
+    "${tool}" -w -F "${CHAIN_NAME}"
+
+    # 七层 SNI 字符串熔断（置于首部，精准狙击 Google 定位等共享 VIP）
+    if [ "${ENABLE_SNI_BLOCK}" = "1" ]; then
+        if has_xt_string "${tool}"; then
+            # 只扫描每条连接上行方向的前 SNI_SCAN_BYTES 字节（TLS ClientHello 必在其中），
+            # 避免对全部大流量逐包做字符串匹配，也减少误伤后续数据。
+            local limit=()
+            if [ "${SNI_SCAN_BYTES}" -gt 0 ]; then
+                if has_connbytes "${tool}"; then
+                    limit=(-m connbytes --connbytes "0:${SNI_SCAN_BYTES}" --connbytes-dir original --connbytes-mode bytes)
+                else
+                    log_warn "${tool}: 内核不支持 xt_connbytes，SNI 匹配将扫描全部 80/443 数据包（CPU 开销较高）。"
+                fi
+            fi
+            local sni_domain port failed=0
+            for sni_domain in ${DEFAULT_SNI_DOMAINS}; do
+                for port in 443 80; do
+                    "${tool}" -w -A "${CHAIN_NAME}" -p tcp --dport "${port}" "${limit[@]}" \
+                        -m string --string "${sni_domain}" --algo bm \
+                        -j REJECT --reject-with tcp-reset || failed=1
+                done
+            done
+            if [ "${failed}" -eq 1 ]; then
+                log_err "${tool}: 部分 SNI 规则加载失败，Google 定位拦截可能不完整！"
+            fi
+        else
+            log_err "${tool}: 内核不支持 xt_string，七层 SNI 拦截未生效（Google 定位将无法拦截）！"
+        fi
+    fi
+
+    # QUIC / HTTP3 (UDP 443) 的 SNI 处于加密的 Initial 包中，字符串匹配无法识别。
+    # 拒绝 UDP 443，迫使客户端回落到 TCP，从而让上面的 SNI 规则生效。
+    if [ "${BLOCK_QUIC}" = "1" ]; then
+        "${tool}" -w -A "${CHAIN_NAME}" -p udp --dport 443 -j REJECT --reject-with "${icmp_reject}"
+    fi
+
+    # 四层 REJECT 规则：针对独立定位 IP 回送 RST，针对 UDP/ICMP 回送 unreachable，让客户端瞬间放弃
+    "${tool}" -w -A "${CHAIN_NAME}" -m set --match-set "${set}" dst -p tcp -j REJECT --reject-with tcp-reset
+    "${tool}" -w -A "${CHAIN_NAME}" -m set --match-set "${set}" dst -j REJECT --reject-with "${icmp_reject}"
+
+    # 挂载到 FORWARD（全体小鸡/容器）与 OUTPUT（宿主机自身）
+    hook_chain "${tool}"
+}
+
+# 只用本地缓存的 IP 重建全部规则（不做 DNS 解析，供守护进程快速自愈）
+load_rules() {
+    load_config
+
+    reload_ipset "${IPSET4}" inet "${CONF_DIR}/ips_v4.txt"
+    build_chain iptables "${IPSET4}" icmp-port-unreachable
+
+    if has_ipv6 && command -v ip6tables >/dev/null 2>&1; then
+        reload_ipset "${IPSET6}" inet6 "${CONF_DIR}/ips_v6.txt"
+        build_chain ip6tables "${IPSET6}" icmp6-port-unreachable
+    fi
+
+    save_system_rules
+}
+
 apply_rules() {
+    acquire_lock
     install_dependencies
     resolve_targets
 
     log_info "正在注入宿主机全局 Netfilter 拦截流水线..."
-
-    # ----------------- IPv4 处理 -----------------
-    local TEMP_SET4="${IPSET4}_tmp"
-    ipset create "${TEMP_SET4}" hash:ip family inet hashsize 1024 maxelem 65536 -exist
-    ipset flush "${TEMP_SET4}"
-
-    if [ -f "${CONF_DIR}/ips_v4.txt" ]; then
-        while read -r ip; do
-            [ -n "${ip}" ] && ipset add "${TEMP_SET4}" "${ip}" -exist
-        done < "${CONF_DIR}/ips_v4.txt"
-    fi
-
-    # 确保主 set 存在
-    ipset create "${IPSET4}" hash:ip family inet hashsize 1024 maxelem 65536 -exist
-    # 原子替换：毫秒级热更新，零丢包
-    ipset swap "${TEMP_SET4}" "${IPSET4}"
-    ipset destroy "${TEMP_SET4}" 2>/dev/null || true
-
-    # 构建 IPv4 自定义 Chain
-    iptables -N "${CHAIN_NAME}" 2>/dev/null || true
-    iptables -F "${CHAIN_NAME}"
-
-    # 进阶特性：七层 SNI 深度包检测精准熔断（置于首部，精准狙击 Google 定位等共享 VIP，绝不误杀 Google Play）
-    local enable_sni=1
-    if [ -f "${CONFIG_FILE}" ]; then
-        # shellcheck disable=SC1090
-        source "${CONFIG_FILE}"
-        [ -n "${ENABLE_SNI_BLOCK}" ] && enable_sni="${ENABLE_SNI_BLOCK}"
-    fi
-
-    if [ "${enable_sni}" = "1" ] && has_xt_string; then
-        for sni_domain in ${DEFAULT_SNI_DOMAINS}; do
-            iptables -A "${CHAIN_NAME}" -p tcp --dport 443 -m string --string "${sni_domain}" --algo bm -j REJECT --reject-with tcp-reset 2>/dev/null || true
-            iptables -A "${CHAIN_NAME}" -p tcp --dport 80 -m string --string "${sni_domain}" --algo bm -j REJECT --reject-with tcp-reset 2>/dev/null || true
-        done
-    fi
-
-    # 四层 REJECT 规则：针对独立定位 IP 回送 RST，针对 UDP/ICMP 回送 unreachable，让客户端瞬间放弃
-    iptables -A "${CHAIN_NAME}" -m set --match-set "${IPSET4}" dst -p tcp -j REJECT --reject-with tcp-reset
-    iptables -A "${CHAIN_NAME}" -m set --match-set "${IPSET4}" dst -j REJECT --reject-with icmp-port-unreachable
-
-    # 清理并挂载到系统入口：FORWARD 链（拦截全体小鸡）与 OUTPUT 链（拦截宿主机自身）
-    while iptables -C FORWARD -j "${CHAIN_NAME}" 2>/dev/null; do
-        iptables -D FORWARD -j "${CHAIN_NAME}" 2>/dev/null
-    done
-    iptables -I FORWARD 1 -j "${CHAIN_NAME}"
-
-    while iptables -C OUTPUT -j "${CHAIN_NAME}" 2>/dev/null; do
-        iptables -D OUTPUT -j "${CHAIN_NAME}" 2>/dev/null
-    done
-    iptables -I OUTPUT 1 -j "${CHAIN_NAME}"
-
-    # ----------------- IPv6 处理 -----------------
-    if has_ipv6 && command -v ip6tables >/dev/null 2>&1; then
-        local TEMP_SET6="${IPSET6}_tmp"
-        ipset create "${TEMP_SET6}" hash:ip family inet6 hashsize 1024 maxelem 65536 -exist
-        ipset flush "${TEMP_SET6}"
-
-        if [ -f "${CONF_DIR}/ips_v6.txt" ]; then
-            while read -r ip; do
-                [ -n "${ip}" ] && ipset add "${TEMP_SET6}" "${ip}" -exist 2>/dev/null || true
-            done < "${CONF_DIR}/ips_v6.txt"
-        fi
-
-        ipset create "${IPSET6}" hash:ip family inet6 hashsize 1024 maxelem 65536 -exist
-        ipset swap "${TEMP_SET6}" "${IPSET6}"
-        ipset destroy "${TEMP_SET6}" 2>/dev/null || true
-
-        ip6tables -N "${CHAIN_NAME}" 2>/dev/null || true
-        ip6tables -F "${CHAIN_NAME}"
-
-        # IPv6 七层 SNI 精准熔断（置于首部）
-        if [ "${enable_sni}" = "1" ] && has_xt_string; then
-            for sni_domain in ${DEFAULT_SNI_DOMAINS}; do
-                ip6tables -A "${CHAIN_NAME}" -p tcp --dport 443 -m string --string "${sni_domain}" --algo bm -j REJECT --reject-with tcp-reset 2>/dev/null || true
-                ip6tables -A "${CHAIN_NAME}" -p tcp --dport 80 -m string --string "${sni_domain}" --algo bm -j REJECT --reject-with tcp-reset 2>/dev/null || true
-            done
-        fi
-
-        # IPv6 四层 IPSet 规则
-        ip6tables -A "${CHAIN_NAME}" -m set --match-set "${IPSET6}" dst -p tcp -j REJECT --reject-with tcp-reset
-        ip6tables -A "${CHAIN_NAME}" -m set --match-set "${IPSET6}" dst -j REJECT --reject-with icmp6-port-unreachable
-
-        while ip6tables -C FORWARD -j "${CHAIN_NAME}" 2>/dev/null; do
-            ip6tables -D FORWARD -j "${CHAIN_NAME}" 2>/dev/null
-        done
-        ip6tables -I FORWARD 1 -j "${CHAIN_NAME}"
-
-        while ip6tables -C OUTPUT -j "${CHAIN_NAME}" 2>/dev/null; do
-            ip6tables -D OUTPUT -j "${CHAIN_NAME}" 2>/dev/null
-        done
-        ip6tables -I OUTPUT 1 -j "${CHAIN_NAME}"
-    fi
-
-    # 持久化规则保存
-    save_system_rules
+    load_rules
+    touch "${STATE_FILE}"
+    release_lock
 
     log_info "宿主机全局防送中规则已成功部署并生效！"
+}
+
+# 某个协议族的规则是否完整，且 NOANYLOC 仍位于 FORWARD / OUTPUT 第 1 位
+rules_healthy() {
+    local tool="$1" set="$2" base
+    ipset list -n "${set}" >/dev/null 2>&1 || return 1
+    "${tool}" -w -S "${CHAIN_NAME}" 2>/dev/null | grep -q -- "--match-set ${set} " || return 1
+    for base in FORWARD OUTPUT; do
+        [ "$("${tool}" -w -S "${base}" 2>/dev/null | sed -n 2p)" = "-A ${base} -j ${CHAIN_NAME}" ] || return 1
+    done
+    return 0
+}
+
+# 规则守护：runman-agent、Docker、ufw 等工具会把自己的 ACCEPT 规则插到 FORWARD 顶部，
+# `nft flush ruleset`（如 nftables.service 重载）会清空整个 iptables-nft 规则集。
+# 这两种情况都会让小鸡流量绕过 NOANYLOC。守护进程每分钟检查一次，发现异常立即用缓存恢复。
+heal_rules() {
+    [ -f "${STATE_FILE}" ] || return 0
+    command -v iptables >/dev/null 2>&1 && command -v ipset >/dev/null 2>&1 || return 0
+
+    local broken=0
+    rules_healthy iptables "${IPSET4}" || broken=1
+    if has_ipv6 && command -v ip6tables >/dev/null 2>&1; then
+        rules_healthy ip6tables "${IPSET6}" || broken=1
+    fi
+    [ "${broken}" -eq 0 ] && return 0
+
+    acquire_lock
+    # 拿到锁后再确认一次 (可能刚被 apply/stop 处理过)
+    if [ -f "${STATE_FILE}" ]; then
+        log_warn "检测到 NOANYLOC 规则缺失或已不在 FORWARD/OUTPUT 第 1 位（可能被 runman-agent / Docker / nftables 重载改动），正在从缓存恢复..."
+        load_rules
+        log_info "规则已恢复。"
+    fi
+    release_lock
 }
 
 # ==============================================================================
@@ -455,50 +559,37 @@ apply_rules() {
 # ==============================================================================
 
 remove_rules() {
+    acquire_lock
     log_info "正在平滑卸载宿主机全局拦截规则..."
 
-    # 循环解除所有 FORWARD / OUTPUT 引用
-    while iptables -C FORWARD -j "${CHAIN_NAME}" 2>/dev/null; do
-        iptables -D FORWARD -j "${CHAIN_NAME}" 2>/dev/null || break
+    local tool base
+    for tool in iptables ip6tables; do
+        command -v "${tool}" >/dev/null 2>&1 || continue
+        for base in FORWARD OUTPUT; do
+            while "${tool}" -w -C "${base}" -j "${CHAIN_NAME}" 2>/dev/null; do
+                "${tool}" -w -D "${base}" -j "${CHAIN_NAME}" 2>/dev/null || break
+            done
+        done
+        "${tool}" -w -F "${CHAIN_NAME}" 2>/dev/null || true
+        "${tool}" -w -X "${CHAIN_NAME}" 2>/dev/null || true
     done
-
-    while iptables -C OUTPUT -j "${CHAIN_NAME}" 2>/dev/null; do
-        iptables -D OUTPUT -j "${CHAIN_NAME}" 2>/dev/null || break
-    done
-
-    iptables -F "${CHAIN_NAME}" 2>/dev/null || true
-    iptables -X "${CHAIN_NAME}" 2>/dev/null || true
     ipset destroy "${IPSET4}" 2>/dev/null || true
-
-    # IPv6 解除
-    if command -v ip6tables >/dev/null 2>&1; then
-        while ip6tables -C FORWARD -j "${CHAIN_NAME}" 2>/dev/null; do
-            ip6tables -D FORWARD -j "${CHAIN_NAME}" 2>/dev/null || break
-        done
-
-        while ip6tables -C OUTPUT -j "${CHAIN_NAME}" 2>/dev/null; do
-            ip6tables -D OUTPUT -j "${CHAIN_NAME}" 2>/dev/null || break
-        done
-
-        ip6tables -F "${CHAIN_NAME}" 2>/dev/null || true
-        ip6tables -X "${CHAIN_NAME}" 2>/dev/null || true
-    fi
     ipset destroy "${IPSET6}" 2>/dev/null || true
 
-    # 挂起定时更新服务，防止定时任务在暂停期间自动激活规则
-    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet noanyloc-update.timer 2>/dev/null; then
-        systemctl stop noanyloc-update.timer >/dev/null 2>&1 || true
-        log_info "已同步挂起后台定时刷新服务 (重新开启防护时将自动恢复)。"
-    fi
-
-    # 持久化同步
-    save_system_rules
-
+    release_lock
     log_info "所有防送中规则已安全移除，宿主机已恢复原始网络转发状态。"
 }
 
+# 暂停防护：移除规则并清除“已启用”标记，定时器与开机服务随之不再加载规则
+pause_protection() {
+    # 先清标记再卸载，避免守护进程在两步之间把规则加回来
+    rm -f "${STATE_FILE}"
+    remove_rules
+    log_info "防护已暂停（重启后也保持暂停），重新开启请执行 noanyloc start。"
+}
+
 # ==============================================================================
-# 持久化与开机自愈服务管理 (解决 iptables-restore 顺序死锁)
+# 持久化与开机自愈服务管理
 # ==============================================================================
 
 save_system_rules() {
@@ -519,32 +610,32 @@ setup_systemd_daemon() {
         return 0
     fi
 
-    local hours=2
-    [ -f "${CONFIG_FILE}" ] && source "${CONFIG_FILE}"
-    [ -n "${UPDATE_INTERVAL_HOURS}" ] && hours="${UPDATE_INTERVAL_HOURS}"
+    load_config
+    local hours="${UPDATE_INTERVAL_HOURS}"
 
-    # 1. 开机自启服务（确保在网络连通后自动载入规则）
+    # 1. 开机自启服务：排在 runman-agent / Docker 之后，确保最后插入、位于 FORWARD 顶部。
+    #    ExecStop 使用 unload：关机时只卸载规则，不清除“已启用”标记。
     cat <<EOF > "${SYSTEMD_SERVICE}"
 [Unit]
 Description=NoAnyLoc Host Level Anti-Relocation Protection
-After=network-online.target
+After=network-online.target nftables.service runman-agent.service docker.service
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=${SCRIPT_PATH} start
-ExecStop=${SCRIPT_PATH} stop
+ExecStart=${SCRIPT_PATH} boot
+ExecStop=${SCRIPT_PATH} unload
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-    # 2. 定时保鲜服务与定时器
+    # 2. 定时保鲜服务与定时器（重新解析 DNS）
     cat <<EOF > "${SYSTEMD_TIMER_SERVICE}"
 [Unit]
 Description=NoAnyLoc Dynamic IP Resolver Updater
-After=network.target
+After=network-online.target
 
 [Service]
 Type=oneshot
@@ -554,12 +645,33 @@ EOF
     cat <<EOF > "${SYSTEMD_TIMER}"
 [Unit]
 Description=Periodically Refresh NoAnyLoc Anti-Relocation IP Sets
-After=network.target
 
 [Timer]
 OnBootSec=10min
 OnUnitActiveSec=${hours}h
-Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    # 3. 规则顺序守护（每分钟检查，被挤下顶部或被清空时立即恢复）
+    cat <<EOF > "${SYSTEMD_HEAL_SERVICE}"
+[Unit]
+Description=NoAnyLoc Rule Order Guard
+
+[Service]
+Type=oneshot
+ExecStart=${SCRIPT_PATH} heal
+EOF
+
+    cat <<EOF > "${SYSTEMD_HEAL_TIMER}"
+[Unit]
+Description=Keep NoAnyLoc rules at the top of FORWARD/OUTPUT
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=10s
 
 [Install]
 WantedBy=timers.target
@@ -567,32 +679,35 @@ EOF
 
     systemctl daemon-reload
     systemctl enable noanyloc.service >/dev/null 2>&1
-    systemctl enable noanyloc-update.timer >/dev/null 2>&1
-    systemctl restart noanyloc-update.timer >/dev/null 2>&1
+    systemctl enable noanyloc-update.timer noanyloc-heal.timer >/dev/null 2>&1
+    systemctl restart noanyloc-update.timer noanyloc-heal.timer >/dev/null 2>&1
 
-    log_info "Systemd 开机自愈服务与定时刷新定时器 (${hours} 小时/次) 已启用！"
+    log_info "Systemd 开机服务、定时刷新 (${hours} 小时/次) 与规则顺序守护 (每分钟) 已启用！"
 }
 
 disable_systemd_daemon() {
     if command -v systemctl >/dev/null 2>&1; then
-        systemctl stop noanyloc-update.timer >/dev/null 2>&1 || true
-        systemctl disable noanyloc-update.timer >/dev/null 2>&1 || true
-        systemctl stop noanyloc.service >/dev/null 2>&1 || true
-        systemctl disable noanyloc.service >/dev/null 2>&1 || true
-        rm -f "${SYSTEMD_SERVICE}" "${SYSTEMD_TIMER}" "${SYSTEMD_TIMER_SERVICE}"
+        systemctl disable --now noanyloc-update.timer noanyloc-heal.timer >/dev/null 2>&1 || true
+        systemctl disable --now noanyloc.service >/dev/null 2>&1 || true
+        rm -f "${SYSTEMD_SERVICE}" "${SYSTEMD_TIMER}" "${SYSTEMD_TIMER_SERVICE}" \
+              "${SYSTEMD_HEAL_SERVICE}" "${SYSTEMD_HEAL_TIMER}"
         systemctl daemon-reload >/dev/null 2>&1 || true
     fi
-    crontab -l 2>/dev/null | grep -v "${SCRIPT_PATH}" | crontab - 2>/dev/null || true
+    if crontab -l 2>/dev/null | grep -q "${SCRIPT_PATH}"; then
+        crontab -l 2>/dev/null | grep -v "${SCRIPT_PATH}" | crontab - 2>/dev/null || true
+    fi
     log_info "后台守护与定时任务已注销。"
 }
 
 setup_cron_fallback() {
-    local hours=2
-    [ -f "${CONFIG_FILE}" ] && source "${CONFIG_FILE}"
-    [ -n "${UPDATE_INTERVAL_HOURS}" ] && hours="${UPDATE_INTERVAL_HOURS}"
+    load_config
+    local hours="${UPDATE_INTERVAL_HOURS}"
 
-    (crontab -l 2>/dev/null | grep -v "${SCRIPT_PATH}" ; echo "0 */${hours} * * * ${SCRIPT_PATH} update >/dev/null 2>&1") | crontab -
-    log_info "Crontab 定时刷新任务已设置 (每 ${hours} 小时一次)。"
+    (crontab -l 2>/dev/null | grep -v "${SCRIPT_PATH}"
+     echo "0 */${hours} * * * ${SCRIPT_PATH} update >/dev/null 2>&1"
+     echo "* * * * * ${SCRIPT_PATH} heal >/dev/null 2>&1"
+     echo "@reboot sleep 30 && ${SCRIPT_PATH} boot >/dev/null 2>&1") | crontab -
+    log_info "Crontab 定时刷新 (每 ${hours} 小时) 与规则守护 (每分钟) 已设置。"
 }
 
 # ==============================================================================
@@ -761,7 +876,10 @@ show_detailed_status() {
                 [ -z "${pkts}" ] && continue
                 local tag="[扩展规则]"
                 local desc="自定义扩展规则"
-                if echo "${rest}" | grep -q "match-set.*tcp-reset"; then
+                if echo "${rest}" | grep -q "udp dpt:443"; then
+                    tag="[QUIC-UDP443]"
+                    desc="QUIC/HTTP3 拒绝 (迫使回落 TCP 以便 SNI 识别)"
+                elif echo "${rest}" | grep -q "match-set.*tcp-reset"; then
                     tag="[IPSet-TCP]"
                     desc="独立定位目标池 (四层 TCP 握手秒级熔断)"
                 elif echo "${rest}" | grep -q "match-set.*icmp"; then
@@ -828,7 +946,10 @@ show_detailed_status() {
                 [ -z "${pkts}" ] && continue
                 local tag="[IPv6-扩展]"
                 local desc="IPv6 自定义拦截规则"
-                if echo "${rest}" | grep -q "match-set.*tcp-reset"; then
+                if echo "${rest}" | grep -q "udp dpt:443"; then
+                    tag="[IPv6-QUIC]"
+                    desc="IPv6 QUIC/HTTP3 拒绝 (迫使回落 TCP)"
+                elif echo "${rest}" | grep -q "match-set.*tcp-reset"; then
                     tag="[IPv6-TCP]"
                     desc="IPv6 IPSet 独立定位池 (TCP 握手秒级熔断)"
                 elif echo "${rest}" | grep -q "match-set.*icmp"; then
@@ -917,38 +1038,37 @@ show_detailed_status() {
 update_self() {
     clear
     echo -e "${CYAN}${BOLD}======================================================================${NC}"
-    echo -e "${CYAN}${BOLD}           NoAnyLoc-Host 在线检查与更新 (GitHub 官方源)               ${NC}"
+    echo -e "${CYAN}${BOLD}           NoAnyLoc-Host 在线检查与更新 (GitHub 仓库直连)             ${NC}"
     echo -e "${CYAN}${BOLD}======================================================================${NC}"
     echo -e "  当前本地版本 : ${GREEN}${SCRIPT_VERSION}${NC}"
-    echo -e "  官方开源仓库 : ${CYAN}https://github.com/0xdabiaoge/NoAnyLoc${NC}"
+    echo -e "  开源仓库     : ${CYAN}${GITHUB_REPO_URL}${NC}"
     echo -e "  正在连接 GitHub 检索最新版本，请稍候...\n"
 
-    local tmp_new="/tmp/noanyloc_update.sh"
-    rm -f "${tmp_new}"
+    local tmp_dir tmp_new
+    tmp_dir=$(mktemp -d /tmp/noanyloc-update.XXXXXX) || { log_err "无法创建临时目录"; return 1; }
+    tmp_new="${tmp_dir}/noanyloc.sh"
 
-    # 优先从官方 Raw 拉取，超时 6 秒自动切换到加速镜像
-    local downloaded=0
-    if curl -fsSL -m 8 "${GITHUB_RAW_URL}" -o "${tmp_new}" 2>/dev/null; then
-        downloaded=1
-    elif curl -fsSL -m 8 "${GHPROXY_RAW_URL}" -o "${tmp_new}" 2>/dev/null; then
-        downloaded=1
-        log_info "已通过全球加速节点成功获取更新脚本。"
-    fi
-
-    if [ "${downloaded}" -ne 1 ] || [ ! -s "${tmp_new}" ]; then
+    # 只从 GitHub 直连拉取（HTTPS），不使用第三方加速镜像
+    if ! curl -fsSL --proto '=https' -m 15 "${GITHUB_RAW_URL}" -o "${tmp_new}" 2>/dev/null || [ ! -s "${tmp_new}" ]; then
         log_err "从 GitHub 获取最新脚本失败，请检查宿主机外网网络连通性！"
-        rm -f "${tmp_new}"
+        rm -rf "${tmp_dir}"
         read -r -p "按回车键返回主菜单..."
         return 1
     fi
 
-    # 完整性校验：检查文件必须包含核心标识与函数
-    if ! grep -q "NOANYLOC" "${tmp_new}" || ! grep -q "check_os" "${tmp_new}"; then
-        log_err "下载到的脚本文件完整性校验失败（可能被网络劫持或源站尚未同步），已终止更新！"
-        rm -f "${tmp_new}"
+    # 基本格式检查（不是安全校验：真正的校验是下面由你核对 SHA256 与变更）
+    if ! head -n1 "${tmp_new}" | grep -q '^#!/usr/bin/env bash' || ! bash -n "${tmp_new}" 2>/dev/null; then
+        log_err "下载到的文件不是有效的 Bash 脚本，已终止更新！"
+        rm -rf "${tmp_dir}"
         read -r -p "按回车键返回主菜单..."
         return 1
     fi
+
+    echo -e "  下载文件 SHA256 : ${YELLOW}$(sha256sum "${tmp_new}" | awk '{print $1}')${NC}"
+    if [ -f "${SCRIPT_PATH}" ] && command -v diff >/dev/null 2>&1; then
+        echo -e "  与本地版本差异 : $(diff "${SCRIPT_PATH}" "${tmp_new}" | grep -c '^[<>]') 行"
+    fi
+    echo -e "  ${YELLOW}更新脚本将以 root 身份运行。请先在 GitHub 上核对该 SHA256 / 提交记录再确认。${NC}"
 
     # 提取远程版本号
     local remote_version
@@ -958,37 +1078,29 @@ update_self() {
     echo -e "  最新远程版本 : ${GREEN}${remote_version}${NC}"
     echo ""
 
+    local prompt="确认安装此版本？(y/N): "
     if [ "${remote_version}" = "${SCRIPT_VERSION}" ]; then
-        read -r -p "当前已经是最新版本 (${SCRIPT_VERSION})，是否强制重新覆盖更新？(y/N): " force_up
-        if [[ ! "${force_up}" =~ ^[yY]$ ]]; then
-            log_info "已取消更新。"
-            rm -f "${tmp_new}"
-            sleep 1
-            return 0
-        fi
+        prompt="当前已经是最新版本 (${SCRIPT_VERSION})，是否仍然覆盖安装？(y/N): "
+    fi
+    read -r -p "${prompt}" confirm_up
+    if [[ ! "${confirm_up}" =~ ^[yY]$ ]]; then
+        log_info "已取消更新。"
+        rm -rf "${tmp_dir}"
+        sleep 1
+        return 0
     fi
 
-    log_info "正在平滑覆盖安装新版本..."
-    chmod +x "${tmp_new}"
-    
-    # 覆盖系统全局命令与当前脚本自身
-    cp -f "${tmp_new}" "${SCRIPT_PATH}"
-    chmod +x "${SCRIPT_PATH}"
-
-    local current_exec
-    current_exec="$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")"
-    if [ -f "${current_exec}" ] && [ "${current_exec}" != "${SCRIPT_PATH}" ]; then
-        cp -f "${tmp_new}" "${current_exec}"
-        chmod +x "${current_exec}"
-    fi
-
-    rm -f "${tmp_new}"
+    log_info "正在覆盖安装新版本..."
+    # 只覆盖系统全局命令 /usr/local/bin/noanyloc，不改动你手里的源码副本
+    install -m 0755 "${tmp_new}" "${SCRIPT_PATH}"
+    rm -rf "${tmp_dir}"
     echo ""
     log_info "NoAnyLoc 系统已成功平滑升级至 ${remote_version}！"
 
-    read -r -p "是否立即重载并应用最新防送中规则库？(Y/n): " reload_rules
+    read -r -p "是否立即用新版本重载防送中规则？(Y/n): " reload_rules
     if [[ ! "${reload_rules}" =~ ^[nN]$ ]]; then
-        apply_rules
+        # 用新脚本执行（当前进程里仍是旧代码）
+        "${SCRIPT_PATH}" start
     fi
 
     read -r -p "升级完成！按回车键返回主菜单..."
@@ -998,32 +1110,57 @@ update_self() {
 # 配置管理菜单 (修改更新间隔 / 开关 SNI)
 # ==============================================================================
 
+# 写入单个配置项（旧版配置文件缺少该字段时自动追加）
+set_config() {
+    local key="$1" value="$2"
+    if grep -q "^${key}=" "${CONFIG_FILE}" 2>/dev/null; then
+        sed -i "s/^${key}=.*/${key}=${value}/" "${CONFIG_FILE}"
+    else
+        echo "${key}=${value}" >> "${CONFIG_FILE}"
+    fi
+}
+
+# 配置变更后：若防护处于开启状态，则用缓存立即重建规则
+reload_if_enabled() {
+    if [ -f "${STATE_FILE}" ]; then
+        acquire_lock
+        load_rules
+        release_lock
+        log_info "规则已按新配置重新加载。"
+    else
+        log_info "防护当前处于暂停状态，下次开启时生效。"
+    fi
+}
+
+on_off() {
+    if [ "$1" = "1" ]; then echo -e "${GREEN}开启${NC}"; else echo -e "${RED}关闭${NC}"; fi
+}
+
 configure_settings() {
     clear
     echo -e "${CYAN}${BOLD}================================================================${NC}"
     echo -e "${CYAN}${BOLD}               NoAnyLoc 守护参数与更新周期配置                  ${NC}"
     echo -e "${CYAN}${BOLD}================================================================${NC}"
 
-    local current_interval=2
-    local current_sni=1
-    [ -f "${CONFIG_FILE}" ] && source "${CONFIG_FILE}"
-    [ -n "${UPDATE_INTERVAL_HOURS}" ] && current_interval="${UPDATE_INTERVAL_HOURS}"
-    [ -n "${ENABLE_SNI_BLOCK}" ] && current_sni="${ENABLE_SNI_BLOCK}"
+    load_config
 
     echo -e "当前配置:"
-    echo -e "  1. 自动保鲜 IP 池刷新周期: ${GREEN}${current_interval} 小时${NC}"
-    echo -e "  2. 高级 SNI 字符串阻断 (xt_string): $([ "${current_sni}" = "1" ] && echo -e "${GREEN}开启${NC}" || echo -e "${RED}关闭${NC}")"
+    echo -e "  1. 自动保鲜 IP 池刷新周期: ${GREEN}${UPDATE_INTERVAL_HOURS} 小时${NC}"
+    echo -e "  2. 高级 SNI 字符串阻断 (xt_string): $(on_off "${ENABLE_SNI_BLOCK}")"
+    echo -e "  3. 拒绝 QUIC / UDP 443 (迫使回落 TCP): $(on_off "${BLOCK_QUIC}")"
+    echo -e "     SNI 扫描范围: 每条连接前 ${SNI_SCAN_BYTES} 字节 (在 ${CONFIG_FILE} 中修改 SNI_SCAN_BYTES)"
     echo ""
     echo -e "  [1] 修改刷新周期 (小时)"
     echo -e "  [2] 切换 SNI 字符串过滤开关"
+    echo -e "  [3] 切换 QUIC (UDP 443) 拒绝开关"
     echo -e "  [0] 返回主菜单"
     echo ""
-    read -r -p "请输入选项 [0-2]: " cfg_opt
+    read -r -p "请输入选项 [0-3]: " cfg_opt
     case "${cfg_opt}" in
         1)
             read -r -p "请输入新的刷新间隔小时数 (建议 1-12 小时): " new_h
             if [[ "${new_h}" =~ ^[0-9]+$ ]] && [ "${new_h}" -gt 0 ]; then
-                sed -i "s/^UPDATE_INTERVAL_HOURS=.*/UPDATE_INTERVAL_HOURS=${new_h}/" "${CONFIG_FILE}"
+                set_config UPDATE_INTERVAL_HOURS "${new_h}"
                 setup_systemd_daemon
                 log_info "更新周期已修改为 ${new_h} 小时，定时器已重载！"
             else
@@ -1032,14 +1169,25 @@ configure_settings() {
             sleep 1.5
             ;;
         2)
-            if [ "${current_sni}" = "1" ]; then
-                sed -i "s/^ENABLE_SNI_BLOCK=.*/ENABLE_SNI_BLOCK=0/" "${CONFIG_FILE}"
-                log_info "已关闭 SNI 过滤，重新加载规则后生效。"
+            if [ "${ENABLE_SNI_BLOCK}" = "1" ]; then
+                set_config ENABLE_SNI_BLOCK 0
+                log_info "已关闭 SNI 过滤。"
             else
-                sed -i "s/^ENABLE_SNI_BLOCK=.*/ENABLE_SNI_BLOCK=1/" "${CONFIG_FILE}"
-                log_info "已开启 SNI 过滤，重新加载规则后生效。"
+                set_config ENABLE_SNI_BLOCK 1
+                log_info "已开启 SNI 过滤。"
             fi
-            apply_rules
+            reload_if_enabled
+            sleep 1.5
+            ;;
+        3)
+            if [ "${BLOCK_QUIC}" = "1" ]; then
+                set_config BLOCK_QUIC 0
+                log_warn "已关闭 QUIC 拒绝：走 QUIC 的 Google 定位请求将无法被 SNI 规则识别。"
+            else
+                set_config BLOCK_QUIC 1
+                log_info "已开启 QUIC 拒绝。"
+            fi
+            reload_if_enabled
             sleep 1.5
             ;;
         *)
@@ -1067,17 +1215,12 @@ uninstall_all() {
     disable_systemd_daemon
     remove_rules
     rm -rf "${CONF_DIR}"
-    rm -f /tmp/noanyloc* 2>/dev/null || true
-
-    local current_exec
-    current_exec="$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")"
-    rm -f "${SCRIPT_PATH}"
-    if [ -f "${current_exec}" ]; then
-        rm -f "${current_exec}"
-    fi
+    rm -rf /tmp/noanyloc.* /tmp/noanyloc-update.* 2>/dev/null || true
+    rm -f "${LOCK_FILE}" "${SCRIPT_PATH}"
 
     echo ""
-    log_info "NoAnyLoc 系统、防火墙规则、定时服务、配置文件及脚本自身已 100% 彻底清除！"
+    log_info "NoAnyLoc 系统、防火墙规则、定时服务、配置文件及 ${SCRIPT_PATH} 已彻底清除。"
+    log_info "（你手动下载/克隆的源码副本不会被删除。）"
     exit 0
 }
 
@@ -1098,6 +1241,13 @@ main_menu() {
         if iptables -C FORWARD -j "${CHAIN_NAME}" 2>/dev/null; then
             is_active=1
         fi
+        local order_status="${RED}NOANYLOC 不在 FORWARD 第 1 位，小鸡流量可能被上方 ACCEPT 放行！${NC}"
+        if [ "$(iptables -w -S FORWARD 2>/dev/null | sed -n 2p)" = "-A FORWARD -j ${CHAIN_NAME}" ]; then
+            order_status="${GREEN}FORWARD 第 1 位 (正常)${NC}"
+        fi
+        if iptables -w -S FORWARD 2>/dev/null | grep -q -- '--comment runman'; then
+            order_status="${order_status} ${CYAN}[检测到 runman-agent]${NC}"
+        fi
 
         local v4_count="0"
         local v6_count="0"
@@ -1109,6 +1259,11 @@ main_menu() {
         local timer_status="${RED}未启用${NC}"
         if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet noanyloc-update.timer 2>/dev/null; then
             timer_status="${GREEN}已启用 (Systemd Timer 自动保鲜)${NC}"
+            if systemctl is-active --quiet noanyloc-heal.timer 2>/dev/null; then
+                timer_status="${timer_status} ${GREEN}+ 规则顺序守护${NC}"
+            else
+                timer_status="${timer_status} ${YELLOW}(规则顺序守护未运行，请选 1 重新开启)${NC}"
+            fi
         elif crontab -l 2>/dev/null | grep -q "${SCRIPT_PATH}"; then
             timer_status="${GREEN}已启用 (Crontab 自动保鲜)${NC}"
         fi
@@ -1132,6 +1287,9 @@ main_menu() {
         echo -e "  * 当前规则条目数 : IPv4: ${GREEN}${v4_count:-0}${NC} 条 | IPv6: ${GREEN}${v6_count:-0}${NC} 条"
         echo -e "  * 动态保鲜守护   : ${timer_status}"
         echo -e "  * 拦截受控链条   : FORWARD (全体容器小鸡) + OUTPUT (宿主机本机)"
+        if [ "${is_active}" -eq 1 ]; then
+            echo -e "  * 规则优先级     : ${order_status}"
+        fi
         echo -e "${CYAN}${BOLD}======================================================================${NC}"
         echo -e "  ${BOLD}1.${NC} 开启 / 重载 宿主机全局防送中 (一键构建双栈拦截规则链)"
         echo -e "  ${BOLD}2.${NC} 暂停 / 解除 全局防护 (安全清退，不残留任何内核规则)"
@@ -1139,7 +1297,7 @@ main_menu() {
         echo -e "  ${BOLD}4.${NC} 运行【全景送中健康体检】(深度探测 Google/YouTube/Cloudflare)"
         echo -e "  ${BOLD}5.${NC} 配置自动保鲜守护参数 (修改刷新周期 / 调整 SNI 阻断)"
         echo -e "  ${BOLD}6.${NC} 查看【实时拦截战报与命中统计】(详细阻断次数与可视化仪表盘)"
-        echo -e "  ${BOLD}7.${NC} 检查并在线更新脚本 (从 GitHub 官方源拉取最新版)"
+        echo -e "  ${BOLD}7.${NC} 检查并在线更新脚本 (从 GitHub 仓库拉取，需核对后确认)"
         echo -e "  ${BOLD}8.${NC} 彻底卸载此脚本与所有自启服务"
         echo -e "  ${BOLD}0.${NC} 退出控制台"
         echo -e "${CYAN}${BOLD}======================================================================${NC}"
@@ -1152,7 +1310,7 @@ main_menu() {
                 read -r -p "按回车键继续..."
                 ;;
             2)
-                remove_rules
+                pause_protection
                 read -r -p "按回车键继续..."
                 ;;
             3)
@@ -1200,7 +1358,7 @@ case "${1:-}" in
         setup_systemd_daemon
         ;;
     stop|disable)
-        remove_rules
+        pause_protection
         ;;
     restart|reload)
         remove_rules
@@ -1208,7 +1366,26 @@ case "${1:-}" in
         setup_systemd_daemon
         ;;
     update|refresh)
-        apply_rules
+        # 定时器调用：防护处于暂停状态时不做任何事
+        if [ -f "${STATE_FILE}" ]; then
+            apply_rules
+        else
+            log_info "防护处于暂停状态，跳过刷新（开启请执行 noanyloc start）。"
+        fi
+        ;;
+    heal)
+        # 规则顺序守护（每分钟由定时器调用）
+        heal_rules
+        ;;
+    boot)
+        # 开机服务调用：仅在防护处于开启状态时加载规则
+        if [ -f "${STATE_FILE}" ]; then
+            apply_rules
+        fi
+        ;;
+    unload)
+        # 关机服务调用：卸载规则但保留“已启用”标记，开机后自动恢复
+        remove_rules
         ;;
     upgrade|update-self)
         update_self
