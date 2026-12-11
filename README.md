@@ -120,15 +120,16 @@ curl -fsSL https://raw.githubusercontent.com/livingfree2023/NoAnyLoc/main/noanyl
 -A FORWARD -o rmbr0 -m comment --comment runman -j ACCEPT
 ```
 
-这两条 ACCEPT 一旦排在 `-j NOANYLOC` 前面，**所有小鸡的出站流量都会直接放行，NOANYLOC 完全失效**。Docker（`DOCKER-USER` / `DOCKER-FORWARD`）、ufw 也有类似行为；另外 `nftables.service` 重载会执行 `flush ruleset`，把 iptables-nft 规则一起清空。
+这两条 ACCEPT 一旦排在 NoAnyLoc 的跳转规则前面，**所有小鸡的出站流量都会直接放行，NOANYLOC 完全失效**。Docker（`DOCKER-USER` / `DOCKER-FORWARD`）、ufw 也有类似行为；另外 `nftables.service` 重载会执行 `flush ruleset`，把 iptables-nft 规则一起清空。
 
 v2.4 的处理方式：
 
-- **规则顺序守护** `noanyloc-heal.timer`：每分钟检查 NOANYLOC 是否仍在 `FORWARD` / `OUTPUT` 第 1 位、规则与 IPSet 是否完整，不满足就用本地缓存（不做 DNS）立即重建。runman 只在自己的规则**缺失**时才插入，所以 NOANYLOC 回到顶部之后会一直保持在上面。最坏情况下的无保护窗口约 1 分钟。
+- **规则顺序守护** `noanyloc-heal.timer`：每分钟检查入口链 `NOANYLOC_FWD` / `NOANYLOC_OUT` 是否仍在 `FORWARD` / `OUTPUT` 第 1 位、规则与 IPSet 是否完整，不满足就用本地缓存（不做 DNS）立即重建。runman 只在自己的规则**缺失**时才插入，所以 NOANYLOC 回到顶部之后会一直保持在上面。最坏情况下的无保护窗口约 1 分钟。
 - **开机顺序**：`noanyloc.service` 排在 `runman-agent.service`、`docker.service`、`nftables.service` 之后启动。
 - **先插入再删除**旧跳转，重建过程中不会出现空窗。
-- 两者互不修改对方的表 / 链：NoAnyLoc 只管 `NOANYLOC` 链和 `noanyloc_v4/v6` 集合；runman 的 `inet runman` 表不受影响，runman 卸载时也只删除它自己的两条规则。
+- 两者互不修改对方的表 / 链：NoAnyLoc 只管 `NOANYLOC`、`NOANYLOC_FWD`、`NOANYLOC_OUT` 三条链和 `noanyloc_v4/v6` 集合；runman 的 `inet runman` 表不受影响，runman 卸载时也只删除它自己的两条规则。
 - WireGuard 独立 IP（`rw*` 网卡）的实例流量同样经过宿主机 `FORWARD`，一样受到拦截。runman 的 rfw（XDP）只处理入站，与本脚本无关。
+- **不会误杀 WireGuard 隧道本身**：runman 独立 IP 的隧道端点端口由平台下发，可能就是 UDP 443。隧道封装包由内核发出、经过 `OUTPUT`，所以 `OUTPUT` 方向的 QUIC 拒绝只针对有用户态 socket 的进程（`-m owner --socket-exists`），内核 WireGuard 封装包不受影响；宿主机上直接运行的 xray / sing-box 等进程仍会被拦截。
 
 检查方法：
 
@@ -136,7 +137,7 @@ v2.4 的处理方式：
 iptables -L FORWARD -n --line-numbers | head -5
 ```
 
-第 1 行必须是 `NOANYLOC`。控制台主菜单的「规则优先级」一栏也会显示这一状态。
+第 1 行必须是 `NOANYLOC_FWD`。控制台主菜单的「规则优先级」一栏也会显示这一状态。
 
 ---
 
@@ -247,7 +248,7 @@ iptables -L FORWARD -n --line-numbers | head -5
 | `noanyloc stop` | **暂停/撤销防护**：清空并卸载自定义规则链，重启后也保持暂停 |
 | `noanyloc restart` | **平滑重载系统**：重新构建 IPSet 内存集合与 Netfilter 流水线 |
 | `noanyloc update` | **强制刷新 IP 资产池**：多路并发解析定位端点并毫秒级热替换（暂停状态下不执行） |
-| `noanyloc heal` | **规则顺序守护**：检查并恢复 NOANYLOC 在 FORWARD/OUTPUT 顶部（定时器每分钟自动执行） |
+| `noanyloc heal` | **规则顺序守护**：检查并恢复 NOANYLOC_FWD / NOANYLOC_OUT 在 FORWARD/OUTPUT 顶部（定时器每分钟自动执行） |
 | `noanyloc upgrade` | **在线升级脚本**：从本仓库 GitHub 直连下载，显示 SHA256 与差异行数，确认后才安装 |
 | `noanyloc stats` | **查看可视化拦截战报**：直观展示拦截次数、阻断数据量及各维度命中明细 |
 | `noanyloc test` | **一键全景体检**：发起对 Google/YouTube/Cloudflare 的穿透诊断并输出报告 |
@@ -328,6 +329,9 @@ iptables -L FORWARD -n --line-numbers | head -5
 - 暂停状态持久化（定时器、开机服务、cron 不会再悄悄重新开启）
 - 临时文件改用 `mktemp` 私有目录；加入 `flock` 防止并发改写防火墙
 - 卸载不再删除你运行的源码文件
+- 入口链拆分为 `NOANYLOC_FWD` / `NOANYLOC_OUT`：`OUTPUT` 方向的 QUIC 拒绝不误杀内核 WireGuard 隧道（runman 独立 IP）
+- 修复 `pipefail` 下 `… | grep -q` 偶发误判（runman IPv6 subnet 模式路由很多时，IPv6 规则可能被跳过）
+- 从 v2.3 升级自动识别“已启用”状态并补装规则顺序守护
 
 上游项目：[0xdabiaoge/NoAnyLoc](https://github.com/0xdabiaoge/NoAnyLoc)
 
