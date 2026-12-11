@@ -12,7 +12,7 @@
 set -o pipefail
 
 # 全局配置常量
-SCRIPT_VERSION="v2.4"
+SCRIPT_VERSION="v2.4.1"
 # 在线更新只从本 fork 的 GitHub 仓库拉取（不再使用第三方加速镜像）
 GITHUB_REPO_URL="https://github.com/livingfree2023/NoAnyLoc"
 GITHUB_RAW_URL="https://raw.githubusercontent.com/livingfree2023/NoAnyLoc/main/noanyloc.sh"
@@ -31,7 +31,9 @@ SYSTEMD_HEAL_SERVICE="/etc/systemd/system/noanyloc-heal.service"
 
 IPSET4="noanyloc_v4"
 IPSET6="noanyloc_v6"
-CHAIN_NAME="NOANYLOC"
+CHAIN_NAME="NOANYLOC"          # 公共规则链（SNI + IPSet）
+FWD_CHAIN="NOANYLOC_FWD"       # FORWARD 入口链（小鸡/容器转发流量）
+OUT_CHAIN="NOANYLOC_OUT"       # OUTPUT 入口链（宿主机本机进程）
 
 # 终端色彩定义
 RED='\033[0;31m'
@@ -140,9 +142,9 @@ log_err() {
 # 检测宿主机是否拥有可用的 IPv6 出口
 has_ipv6() {
     if [ -f /proc/net/if_inet6 ]; then
-        if ip -6 route show default 2>/dev/null | grep -qE 'default'; then
+        if ip -6 route show default 2>/dev/null | grep -E 'default' >/dev/null; then
             return 0
-        elif ip -6 route show 2>/dev/null | grep -qE '^[0-9a-fA-F:]+/'; then
+        elif ip -6 route show 2>/dev/null | grep -E '^[0-9a-fA-F:]+/' >/dev/null; then
             return 0
         fi
     fi
@@ -185,6 +187,18 @@ BLOCK_QUIC=1
 # SNI 只扫描每条连接上行的前 N 字节 (0 = 扫描全部数据包，CPU 开销大)
 SNI_SCAN_BYTES=8192
 EOF
+    fi
+
+    # 旧版 (v2.3) 升级兼容：旧版没有“已启用”标记。若规则当前已挂载，视为已开启，
+    # 并重新生成 systemd 单元（加入规则顺序守护）。
+    if [ ! -f "${STATE_FILE}" ] && [ ! -f "${CONF_DIR}/.state_migrated" ]; then
+        if command -v iptables >/dev/null 2>&1 && iptables -w -C FORWARD -j "${CHAIN_NAME}" 2>/dev/null; then
+            touch "${STATE_FILE}"
+            if [ -f "${SYSTEMD_SERVICE}" ] && [ ! -f "${SYSTEMD_HEAL_TIMER}" ]; then
+                NEED_UNIT_UPGRADE=1
+            fi
+        fi
+        touch "${CONF_DIR}/.state_migrated"
     fi
 
     # 软链接自身到 /usr/local/bin/noanyloc
@@ -366,6 +380,9 @@ load_config() {
     [[ "${SNI_SCAN_BYTES}" =~ ^[0-9]+$ ]] || SNI_SCAN_BYTES=8192
 }
 
+# 注意：脚本启用了 pipefail。管道末尾不要用 grep -q（提前退出会让上游收到 SIGPIPE，
+# 整条管道被判为失败）；改用 grep ... >/dev/null 读完全部输入。
+
 # 互斥锁：防止定时刷新、规则守护与手动操作同时改写防火墙
 acquire_lock() {
     command -v flock >/dev/null 2>&1 || return 0
@@ -427,18 +444,47 @@ reload_ipset() {
     ipset destroy "${tmp_set}" 2>/dev/null || true
 }
 
-# 把 NOANYLOC 挂到 FORWARD / OUTPUT 第 1 位。
-# 先插入新跳转再删除旧跳转，替换过程中不会出现无保护的空窗。
+# 基础链对应的入口链
+entry_chain() {
+    if [ "$1" = "FORWARD" ]; then echo "${FWD_CHAIN}"; else echo "${OUT_CHAIN}"; fi
+}
+
+# 把入口链挂到 FORWARD / OUTPUT 第 1 位。
+# 先插入新跳转再删除旧跳转（含旧版直接跳 NOANYLOC 的规则），替换过程中不会出现无保护的空窗。
 hook_chain() {
-    local tool="$1" base n
+    local tool="$1" base entry n
     for base in FORWARD OUTPUT; do
-        "${tool}" -w -I "${base}" 1 -j "${CHAIN_NAME}"
-        # iptables -S 第 1 行是 -P 策略，所以规则序号 = 行号 - 1；从后往前删
-        for n in $("${tool}" -w -S "${base}" 2>/dev/null \
-                | awk -v r="-A ${base} -j ${CHAIN_NAME}" '$0 == r { print NR - 1 }' | sort -rn); do
-            [ "${n}" -gt 1 ] && "${tool}" -w -D "${base}" "${n}" 2>/dev/null
+        entry=$(entry_chain "${base}")
+        "${tool}" -w -I "${base}" 1 -j "${entry}"
+        # iptables -S 第 1 行是 -P 策略，所以规则序号 = 行号 - 1；保留第 1 条，其余从后往前删
+        for n in $("${tool}" -w -S "${base}" 2>/dev/null                 | awk -v a="-A ${base} -j ${entry}" -v b="-A ${base} -j ${CHAIN_NAME}"                       'NR > 2 && ($0 == a || $0 == b) { print NR - 1 }' | sort -rn); do
+            "${tool}" -w -D "${base}" "${n}" 2>/dev/null
         done
     done
+}
+
+# 构建 FORWARD / OUTPUT 入口链: $1=iptables|ip6tables $2=ICMP 拒绝类型
+# QUIC (UDP 443) 拒绝放在入口链里，以便 OUTPUT 方向可以只针对用户态进程：
+# 内核 WireGuard 隧道（如 runman 独立 IP，端点端口可能就是 443）的封装包没有用户态 socket，不会被误杀。
+build_entry_chains() {
+    local tool="$1" icmp_reject="$2" entry
+    for entry in "${FWD_CHAIN}" "${OUT_CHAIN}"; do
+        "${tool}" -w -N "${entry}" 2>/dev/null || true
+        "${tool}" -w -F "${entry}"
+    done
+
+    if [ "${BLOCK_QUIC}" = "1" ]; then
+        "${tool}" -w -A "${FWD_CHAIN}" -p udp --dport 443 -j REJECT --reject-with "${icmp_reject}"
+        if probe_rule "${tool}" -p udp -m owner --socket-exists -j RETURN; then
+            "${tool}" -w -A "${OUT_CHAIN}" -p udp --dport 443 -m owner --socket-exists \
+                -j REJECT --reject-with "${icmp_reject}"
+        else
+            log_warn "${tool}: 内核不支持 xt_owner，宿主机本机进程的 QUIC 未拦截（小鸡转发流量不受影响）。"
+        fi
+    fi
+
+    "${tool}" -w -A "${FWD_CHAIN}" -j "${CHAIN_NAME}"
+    "${tool}" -w -A "${OUT_CHAIN}" -j "${CHAIN_NAME}"
 }
 
 # 为单个协议族构建 NOANYLOC 链: $1=iptables|ip6tables $2=IPSet 名 $3=ICMP 拒绝类型
@@ -477,15 +523,13 @@ build_chain() {
         fi
     fi
 
-    # QUIC / HTTP3 (UDP 443) 的 SNI 处于加密的 Initial 包中，字符串匹配无法识别。
-    # 拒绝 UDP 443，迫使客户端回落到 TCP，从而让上面的 SNI 规则生效。
-    if [ "${BLOCK_QUIC}" = "1" ]; then
-        "${tool}" -w -A "${CHAIN_NAME}" -p udp --dport 443 -j REJECT --reject-with "${icmp_reject}"
-    fi
-
     # 四层 REJECT 规则：针对独立定位 IP 回送 RST，针对 UDP/ICMP 回送 unreachable，让客户端瞬间放弃
     "${tool}" -w -A "${CHAIN_NAME}" -m set --match-set "${set}" dst -p tcp -j REJECT --reject-with tcp-reset
     "${tool}" -w -A "${CHAIN_NAME}" -m set --match-set "${set}" dst -j REJECT --reject-with "${icmp_reject}"
+
+    # QUIC / HTTP3 (UDP 443) 的 SNI 处于加密的 Initial 包中，字符串匹配无法识别。
+    # 入口链拒绝 UDP 443，迫使客户端回落到 TCP，从而让上面的 SNI 规则生效。
+    build_entry_chains "${tool}" "${icmp_reject}"
 
     # 挂载到 FORWARD（全体小鸡/容器）与 OUTPUT（宿主机自身）
     hook_chain "${tool}"
@@ -523,9 +567,12 @@ apply_rules() {
 rules_healthy() {
     local tool="$1" set="$2" base
     ipset list -n "${set}" >/dev/null 2>&1 || return 1
-    "${tool}" -w -S "${CHAIN_NAME}" 2>/dev/null | grep -q -- "--match-set ${set} " || return 1
+    "${tool}" -w -S "${CHAIN_NAME}" 2>/dev/null | grep -- "--match-set ${set} " >/dev/null || return 1
+    local entry
     for base in FORWARD OUTPUT; do
-        [ "$("${tool}" -w -S "${base}" 2>/dev/null | sed -n 2p)" = "-A ${base} -j ${CHAIN_NAME}" ] || return 1
+        entry=$(entry_chain "${base}")
+        "${tool}" -w -S "${entry}" 2>/dev/null | grep -x -- "-A ${entry} -j ${CHAIN_NAME}" >/dev/null || return 1
+        [ "$("${tool}" -w -S "${base}" 2>/dev/null | sed -n 2p)" = "-A ${base} -j ${entry}" ] || return 1
     done
     return 0
 }
@@ -562,16 +609,22 @@ remove_rules() {
     acquire_lock
     log_info "正在平滑卸载宿主机全局拦截规则..."
 
-    local tool base
+    local tool base target chain
     for tool in iptables ip6tables; do
         command -v "${tool}" >/dev/null 2>&1 || continue
         for base in FORWARD OUTPUT; do
-            while "${tool}" -w -C "${base}" -j "${CHAIN_NAME}" 2>/dev/null; do
-                "${tool}" -w -D "${base}" -j "${CHAIN_NAME}" 2>/dev/null || break
+            # 同时清理旧版 (v2.3/v2.4) 直接跳转 NOANYLOC 的规则
+            for target in "$(entry_chain "${base}")" "${CHAIN_NAME}"; do
+                while "${tool}" -w -C "${base}" -j "${target}" 2>/dev/null; do
+                    "${tool}" -w -D "${base}" -j "${target}" 2>/dev/null || break
+                done
             done
         done
-        "${tool}" -w -F "${CHAIN_NAME}" 2>/dev/null || true
-        "${tool}" -w -X "${CHAIN_NAME}" 2>/dev/null || true
+        # 先删入口链（它们引用 NOANYLOC），再删 NOANYLOC
+        for chain in "${FWD_CHAIN}" "${OUT_CHAIN}" "${CHAIN_NAME}"; do
+            "${tool}" -w -F "${chain}" 2>/dev/null || true
+            "${tool}" -w -X "${chain}" 2>/dev/null || true
+        done
     done
     ipset destroy "${IPSET4}" 2>/dev/null || true
     ipset destroy "${IPSET6}" 2>/dev/null || true
@@ -693,7 +746,7 @@ disable_systemd_daemon() {
               "${SYSTEMD_HEAL_SERVICE}" "${SYSTEMD_HEAL_TIMER}"
         systemctl daemon-reload >/dev/null 2>&1 || true
     fi
-    if crontab -l 2>/dev/null | grep -q "${SCRIPT_PATH}"; then
+    if crontab -l 2>/dev/null | grep "${SCRIPT_PATH}" >/dev/null; then
         crontab -l 2>/dev/null | grep -v "${SCRIPT_PATH}" | crontab - 2>/dev/null || true
     fi
     log_info "后台守护与定时任务已注销。"
@@ -831,7 +884,9 @@ show_detailed_status() {
 
         if iptables -L "${CHAIN_NAME}" -v -n -x >/dev/null 2>&1; then
             v4_active=1
-            v4_lines=$(iptables -L "${CHAIN_NAME}" -v -n -x 2>/dev/null | tail -n +3)
+            v4_lines=$(for c in "${FWD_CHAIN}" "${OUT_CHAIN}" "${CHAIN_NAME}"; do
+                iptables -L "${c}" -v -n -x 2>/dev/null | tail -n +3
+            done | awk -v j="${CHAIN_NAME}" '$3 != j')
             while read -r pkts bytes rest; do
                 if [[ "${pkts}" =~ ^[0-9]+$ ]]; then
                     v4_total_pkts=$((v4_total_pkts + pkts))
@@ -848,7 +903,9 @@ show_detailed_status() {
 
         if has_ipv6 && command -v ip6tables >/dev/null 2>&1 && ip6tables -L "${CHAIN_NAME}" -v -n -x >/dev/null 2>&1; then
             v6_active=1
-            v6_lines=$(ip6tables -L "${CHAIN_NAME}" -v -n -x 2>/dev/null | tail -n +3)
+            v6_lines=$(for c in "${FWD_CHAIN}" "${OUT_CHAIN}" "${CHAIN_NAME}"; do
+                ip6tables -L "${c}" -v -n -x 2>/dev/null | tail -n +3
+            done | awk -v j="${CHAIN_NAME}" '$3 != j')
             while read -r pkts bytes rest; do
                 if [[ "${pkts}" =~ ^[0-9]+$ ]]; then
                     v6_total_pkts=$((v6_total_pkts + pkts))
@@ -879,6 +936,7 @@ show_detailed_status() {
                 if echo "${rest}" | grep -q "udp dpt:443"; then
                     tag="[QUIC-UDP443]"
                     desc="QUIC/HTTP3 拒绝 (迫使回落 TCP 以便 SNI 识别)"
+                    echo "${rest}" | grep -q "owner" && desc="${desc} · 宿主机进程"
                 elif echo "${rest}" | grep -q "match-set.*tcp-reset"; then
                     tag="[IPSet-TCP]"
                     desc="独立定位目标池 (四层 TCP 握手秒级熔断)"
@@ -1238,14 +1296,14 @@ main_menu() {
         clear
         # 实时检测运行状态
         local is_active=0
-        if iptables -C FORWARD -j "${CHAIN_NAME}" 2>/dev/null; then
+        if iptables -C FORWARD -j "${FWD_CHAIN}" 2>/dev/null; then
             is_active=1
         fi
-        local order_status="${RED}NOANYLOC 不在 FORWARD 第 1 位，小鸡流量可能被上方 ACCEPT 放行！${NC}"
-        if [ "$(iptables -w -S FORWARD 2>/dev/null | sed -n 2p)" = "-A FORWARD -j ${CHAIN_NAME}" ]; then
+        local order_status="${RED}${FWD_CHAIN} 不在 FORWARD 第 1 位，小鸡流量可能被上方 ACCEPT 放行！${NC}"
+        if [ "$(iptables -w -S FORWARD 2>/dev/null | sed -n 2p)" = "-A FORWARD -j ${FWD_CHAIN}" ]; then
             order_status="${GREEN}FORWARD 第 1 位 (正常)${NC}"
         fi
-        if iptables -w -S FORWARD 2>/dev/null | grep -q -- '--comment runman'; then
+        if iptables -w -S FORWARD 2>/dev/null | grep -- '--comment runman' >/dev/null; then
             order_status="${order_status} ${CYAN}[检测到 runman-agent]${NC}"
         fi
 
@@ -1264,7 +1322,7 @@ main_menu() {
             else
                 timer_status="${timer_status} ${YELLOW}(规则顺序守护未运行，请选 1 重新开启)${NC}"
             fi
-        elif crontab -l 2>/dev/null | grep -q "${SCRIPT_PATH}"; then
+        elif crontab -l 2>/dev/null | grep "${SCRIPT_PATH}" >/dev/null; then
             timer_status="${GREEN}已启用 (Crontab 自动保鲜)${NC}"
         fi
 
@@ -1351,6 +1409,10 @@ main_menu() {
 check_root
 check_os
 init_env
+if [ "${NEED_UNIT_UPGRADE:-0}" = "1" ]; then
+    log_info "检测到旧版安装，正在升级 systemd 单元（加入规则顺序守护）..."
+    setup_systemd_daemon
+fi
 
 case "${1:-}" in
     start|enable)
