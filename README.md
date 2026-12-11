@@ -137,6 +137,14 @@ v2.4 的处理方式：
 iptables -L FORWARD -n --line-numbers | head -5
 ```
 
+### Podman / netavark（nftables 驱动）与 Alpine 小鸡
+
+已在 Debian 13 KVM 宿主机（Podman 5.4 + netavark，nftables 驱动，Alpine 容器）上实测：
+
+- netavark 的放行规则在它自己的 `inet netavark` 表里，**不会**插入 iptables `FORWARD`，因此不存在顺序冲突；NoAnyLoc 的 REJECT 在另一张表里，任何一处拒绝都会生效。
+- **脚本装在宿主机上，不要装进 Alpine 小鸡里**。小鸡没有 `CAP_NET_ADMIN`，无法也不需要改防火墙；`check_os` 也只接受 Debian / Ubuntu。宿主机上的规则对所有小鸡的转发流量统一生效，小鸡里装什么系统都无所谓。
+- 实测结果（从 Alpine 小鸡发起）：`geolocation.googleapis.com`（IPv4 + IPv6）、`gs-loc.apple.com`、`*.ls.apple.com` 被 RST；UDP 443 被拒绝、UDP 53 正常；`www.google.com`、`play.googleapis.com`、YouTube、Apple、GitHub 正常。在 FORWARD 顶部人为插入放行规则后，小鸡可以访问定位 API，约 1 分钟内被守护恢复。
+
 第 1 行必须是 `NOANYLOC_FWD`。控制台主菜单的「规则优先级」一栏也会显示这一状态。
 
 ---
@@ -159,10 +167,29 @@ iptables -L FORWARD -n --line-numbers | head -5
 - **SNI 字符串匹配按单个数据包进行**：启用后量子密钥交换的 ClientHello 可能超过 1 个 TCP 包，而 Chrome 会随机打乱扩展顺序，SNI 偶尔会落在第 2 个包里。这种情况下仍可命中（第 2 个包同样会被扫描），但域名恰好被包边界切开时会漏掉。
 - **ECH（加密 ClientHello）** 普及后，SNI 拦截会逐步失效。
 - **字符串匹配不只看 SNI**：80/443 上行前 8 KB 中出现 `locationhistory`、`semanticlocation`、`.ls.apple.com` 等字样的请求都会被重置（包括 Apple 地图）。
+- **`www.googleapis.com/geolocation/v1/geolocate` 有意不拦截**：Google 定位 API 也挂在共享域名 `www.googleapis.com` 下，路径在 TLS 加密内容里，SNI 和 IP 都无法区分，拦截它会连带拦掉大量 Google 服务（含 Play 登录）。它主要在**用户在浏览器里允许网站获取位置**时才会被调用（如 Chrome / Firefox 的网页定位、Google 搜索“使用精确位置”），以及少数自带 API Key 的应用 / 设备；安卓系统后台定位走的是已拦截的专用域名。这部分只能靠用户侧配合，见下方「给小鸡用户的提示」。
 - **IPSet 层依赖本机 DNS 结果**：小鸡用 DoH 或其他解析器可能拿到不同的 CDN 节点 IP，因此这一层只是辅助，主力是 SNI 层。
 - **隧道内的流量**（小鸡自己再套 WireGuard / 代理）无法识别。
 - 本脚本会检查小鸡流量内容（字符串匹配）并拒绝部分服务，**请告知你的用户**。
 - 内核缺少 `xt_string` 时（部分精简云内核，如 Ubuntu `linux-kvm`），SNI 层无法加载，脚本会明确报错，而不是静默跳过。可以用 `iptables -S NOANYLOC | grep -c string` 确认。
+
+---
+
+## 📢 给小鸡用户的提示（可直接转发）
+
+> **【重要】请勿在代理环境下授权网页 / 应用获取位置**
+>
+> 本机已在宿主机层面拦截 Google、Apple、Microsoft 等系统级定位上报，但以下情况仍会把你手机 / 电脑周围的 Wi-Fi 信息经由本机 IP 发给 Google，可能导致 IP 被识别为中国大陆（“送中”），影响所有用户：
+>
+> 1. **浏览器弹出“xx 网站想要获取你的位置”时，请点“拒绝 / 阻止”。** 尤其不要在 Google 搜索里点击“使用精确位置 / 更新位置”。
+> 2. **建议直接关闭浏览器定位：**
+>    - Chrome / Edge：设置 → 隐私和安全 → 网站设置 → 位置信息 → 选择“不允许网站查看你的位置信息”
+>    - Firefox：地址栏输入 `about:config`，将 `geo.enabled` 设为 `false`
+>    - Safari / iOS：设置 → 隐私与安全性 → 定位服务 → Safari 网站 → 永不
+> 3. **安卓手机：** 设置 → 位置信息 → 位置信息服务 → **Google 位置信息精确度** → 关闭；并关闭“WLAN 扫描”和“蓝牙扫描”。
+> 4. 不要通过代理使用需要定位的地图、外卖、打车类应用。
+>
+> 因个人授权定位导致 IP 被送中的，可能影响同机所有用户，感谢配合。
 
 ---
 
